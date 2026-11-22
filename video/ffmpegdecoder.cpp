@@ -42,7 +42,7 @@ extern "C"
 namespace
 {
 
-static std::vector<std::string> resolveHostnameToIPs(const std::string& hostname)
+std::vector<std::string> resolveHostnameToIPs(const std::string& hostname)
 {
     std::vector<std::string> result;
     addrinfo hints = {};
@@ -103,7 +103,7 @@ void FreeVideoCodecContext(AVCodecContext*& videoCodecContext)
 }
 
 
-inline void Shutdown(const std::unique_ptr<boost::thread>& th)
+void Shutdown(const std::unique_ptr<boost::thread>& th)
 {
     if (th)
     {
