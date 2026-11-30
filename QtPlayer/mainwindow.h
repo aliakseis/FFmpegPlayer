@@ -30,7 +30,6 @@ private:
     QListWidget* m_playlist{};
     QStringList m_files;
     int m_currentIndex{-1};
-    bool m_isOpeningFile{false};
     QAction* m_playlistAction{};
 };
 MainWindow* getMainWindow();

@@ -61,10 +61,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     connect(p->getDecoder(), &FFmpegDecoderWrapper::onPlayingFinished, this,
             [this]
             {
-                // FFmpegDecoder::close() also emits playingFinished(). Suppress it while
-                // opening/replacing a file, otherwise openUrls()->close()->playNext()
-                // recursively opens files forever.
-                if (!m_isOpeningFile && !m_files.isEmpty())
+                if (!m_files.isEmpty())
                     playNext();
             });
     connect(m_playlist, &QListWidget::itemDoubleClicked, this,
@@ -110,9 +107,7 @@ void MainWindow::buildPlayerMenus()
     connect(stop, &QAction::triggered, this,
             [this]
             {
-                m_isOpeningFile = true;
                 getPlayer()->stopVideo();
-                m_isOpeningFile = false;
             });
     //auto* toolbar = addToolBar(tr("Player"));
     //toolbar->setObjectName("PlayerToolbar");
@@ -215,9 +210,7 @@ void MainWindow::playPlaylistRow(int row)
         return;
     m_currentIndex = row;
     m_playlist->setCurrentRow(row);
-    m_isOpeningFile = true;
     getPlayer()->playFile(m_files.at(row));
-    m_isOpeningFile = false;
     statusBar()->showMessage(m_files.at(row));
 }
 

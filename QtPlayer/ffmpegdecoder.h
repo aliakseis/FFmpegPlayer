@@ -41,7 +41,11 @@ public:
 
     IFrameDecoder* getFrameDecoder() const { return m_frameDecoder.get(); }
 
-    void playingFinished() override { emit onPlayingFinished(); }
+    void onEndOfStream(int idx, bool /*error*/) override 
+    {
+        if (idx == 0)
+            emit onPlayingFinished(); 
+    }
     void changedFramePosition(
         long long start, long long frame, long long total) override
     {
