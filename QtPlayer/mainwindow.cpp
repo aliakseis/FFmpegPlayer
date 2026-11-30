@@ -56,7 +56,13 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     m_playlistAction = new QAction(tr("Playlist"), this);
     m_playlistAction->setCheckable(true);
     connect(m_playlistAction, &QAction::toggled, playlistDock, &QDockWidget::setVisible);
-    connect(playlistDock, &QDockWidget::visibilityChanged, m_playlistAction, &QAction::setChecked);
+    connect(playlistDock, &QDockWidget::visibilityChanged, [this, playlistDock](bool visible)
+        {
+            bool ok = disconnect(m_playlistAction, &QAction::toggled, playlistDock, &QDockWidget::setVisible);
+            Q_ASSERT(ok);
+            m_playlistAction->setChecked(visible);
+            connect(m_playlistAction, &QAction::toggled, playlistDock, &QDockWidget::setVisible);
+        });
     buildPlayerMenus();
     connect(p->getDecoder(), &FFmpegDecoderWrapper::onPlayingFinished, this,
             [this]
