@@ -421,6 +421,14 @@ bool FFmpegDecoder::openUrls(std::initializer_list<std::string> urls, const std:
                 if (isHttps || boost::starts_with(url, "http://")) // seems to be a bug
                 {
                     av_dict_set(&streamOpts, "timeout", "5000000", 0); // 5 seconds tcp timeout.
+
+                    // Let FFmpeg itself recover ordinary HTTP disconnects first.
+                    // The worker-level retry handles errors that still escape from av_read_frame().
+                    av_dict_set(&streamOpts, "reconnect", "1", 0);
+                    av_dict_set(&streamOpts, "reconnect_delay_max", "10", 0);
+                    av_dict_set(&streamOpts, "respect_retry_after", "1", 0);
+                    av_dict_set(&streamOpts, "reconnect_on_network_error", "1", 0);
+                    av_dict_set(&streamOpts, "reconnect_on_http_error", "429,500,502,503,504", 0);
                 }
 #if HHO_HACK
                 if (useHHO && !hostname.empty())
