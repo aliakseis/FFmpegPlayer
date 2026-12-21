@@ -328,6 +328,8 @@ void CPlayerViewD2D::updateFrame()
         return;
     }
 
+    CSingleLock lock(&m_csSurface, TRUE);
+
     CHwndRenderTarget* renderTarget = LockRenderTarget();
     if (!renderTarget)
     {
@@ -340,8 +342,6 @@ void CPlayerViewD2D::updateFrame()
     m_sourceSize.cy = data.height;
 
     CComQIPtr<ID2D1DeviceContext> spContext(*renderTarget);
-
-    CSingleLock lock(&m_csSurface, TRUE);
 
     if (!m_spEffect)
     {
