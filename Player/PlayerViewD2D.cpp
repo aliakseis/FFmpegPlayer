@@ -87,6 +87,7 @@ BEGIN_MESSAGE_MAP(CPlayerViewD2D, CView)
     ON_COMMAND(ID_FILE_PRINT, &CView::OnFilePrint)
     ON_COMMAND(ID_FILE_PRINT_DIRECT, &CView::OnFilePrint)
     ON_COMMAND(ID_FILE_PRINT_PREVIEW, &CView::OnFilePrintPreview)
+    ON_COMMAND(ID_EDIT_COPY, &CPlayerViewD2D::OnEditCopy)
     ON_REGISTERED_MESSAGE(AFX_WM_DRAW2D, &CPlayerViewD2D::OnDraw2D)
     ON_MESSAGE(WM_DRAW_FRAME, &CPlayerViewD2D::DrawFrame)
     ON_WM_CREATE()
@@ -418,4 +419,240 @@ void CPlayerViewD2D::OnDropFiles(HDROP hDropInfo)
 {
     GetDocument()->OnDropFiles(hDropInfo);
     CView::OnDropFiles(hDropInfo);
+}
+
+void CPlayerViewD2D::OnEditCopy()
+{
+    // Synchronize with frame updates and rendering.
+    CSingleLock lock(&m_csSurface, TRUE);
+
+    if (!m_spEffect || m_sourceSize.cx <= 0 || m_sourceSize.cy <= 0)
+        return;
+
+    const bool upend = GetDocument()->isOrientationUpend();
+
+    UINT32 width = static_cast<UINT32>(m_sourceSize.cx);
+    UINT32 height = static_cast<UINT32>(m_sourceSize.cy);
+
+    if (upend)
+        std::swap(width, height);
+
+    // Check allocation size before rendering.
+    const ULONGLONG stride64 = static_cast<ULONGLONG>(width) * 4;
+    const ULONGLONG imageSize64 = stride64 * height;
+    const ULONGLONG totalSize64 = sizeof(BITMAPINFOHEADER) + imageSize64;
+
+    if (stride64 > (std::numeric_limits<UINT32>::max)() ||
+        totalSize64 > (std::numeric_limits<SIZE_T>::max)())
+        return;
+
+    const UINT32 stride = static_cast<UINT32>(stride64);
+    const SIZE_T imageSize = static_cast<SIZE_T>(imageSize64);
+    const SIZE_T totalSize = static_cast<SIZE_T>(totalSize64);
+
+    CHwndRenderTarget* renderTarget = LockRenderTarget();
+    if (!renderTarget)
+        return;
+
+    CComQIPtr<ID2D1DeviceContext> context(*renderTarget);
+
+    if (!context)
+    {
+        UnlockRenderTarget();
+        return;
+    }
+
+    // Preserve the original render target and transform.
+    CComPtr<ID2D1Image> originalTarget;
+    context->GetTarget(&originalTarget);
+
+    D2D1_MATRIX_3X2_F originalTransform;
+    context->GetTransform(&originalTransform);
+
+    float originalDpiX = 96.0f;
+    float originalDpiY = 96.0f;
+    context->GetDpi(&originalDpiX, &originalDpiY);
+
+    // A BGRA bitmap used as an offscreen rendering target.
+    D2D1_BITMAP_PROPERTIES1 targetProps = {};
+
+    targetProps.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    targetProps.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+    targetProps.dpiX = 96.0f;
+    targetProps.dpiY = 96.0f;
+    targetProps.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
+
+    CComPtr<ID2D1Bitmap1> targetBitmap;
+
+    HRESULT hr = context->CreateBitmap(
+        D2D1::SizeU(width, height),
+        nullptr,
+        0,
+        targetProps,
+        &targetBitmap);
+
+    if (FAILED(hr))
+    {
+        UnlockRenderTarget();
+        return;
+    }
+
+    // Render the video image to the offscreen bitmap.
+    context->SetTarget(targetBitmap);
+    context->SetDpi(96.0f, 96.0f);
+
+    auto transform = D2D1::Matrix3x2F::Identity();
+
+    if (upend)
+    {
+        std::swap(transform._11, transform._21);
+        std::swap(transform._12, transform._22);
+    }
+
+    if (GetDocument()->isOrientationMirrorx())
+    {
+        transform._11 = -transform._11;
+        transform._21 = -transform._21;
+        transform._31 += width;
+    }
+
+    if (GetDocument()->isOrientationMirrory())
+    {
+        transform._12 = -transform._12;
+        transform._22 = -transform._22;
+        transform._32 += height;
+    }
+
+    context->BeginDraw();
+
+    context->SetTransform(transform);
+    context->Clear(D2D1::ColorF(D2D1::ColorF::Black));
+
+    context->DrawImage(
+        m_spEffect,
+        D2D1_INTERPOLATION_MODE_LINEAR);
+
+    hr = context->EndDraw();
+
+    // Restore the original rendering state.
+    context->SetTarget(originalTarget);
+    context->SetTransform(originalTransform);
+    context->SetDpi(originalDpiX, originalDpiY);
+
+    if (FAILED(hr))
+    {
+        UnlockRenderTarget();
+        return;
+    }
+
+    // Create a CPU-readable staging bitmap.
+    D2D1_BITMAP_PROPERTIES1 readbackProps = targetProps;
+
+    readbackProps.bitmapOptions =
+        D2D1_BITMAP_OPTIONS_CPU_READ |
+        D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+
+    CComPtr<ID2D1Bitmap1> readbackBitmap;
+
+    hr = context->CreateBitmap(
+        D2D1::SizeU(width, height),
+        nullptr,
+        0,
+        readbackProps,
+        &readbackBitmap);
+
+    if (SUCCEEDED(hr))
+        hr = readbackBitmap->CopyFromBitmap(
+            nullptr, targetBitmap, nullptr);
+
+    if (FAILED(hr))
+    {
+        UnlockRenderTarget();
+        return;
+    }
+
+    // Allocate clipboard-compatible memory.
+    HGLOBAL hMemory = ::GlobalAlloc(GMEM_MOVEABLE, totalSize);
+
+    if (!hMemory)
+    {
+        UnlockRenderTarget();
+        return;
+    }
+
+    void* memory = ::GlobalLock(hMemory);
+
+    if (!memory)
+    {
+        ::GlobalFree(hMemory);
+        UnlockRenderTarget();
+        return;
+    }
+
+    BITMAPINFOHEADER header = {};
+
+    header.biSize = sizeof(BITMAPINFOHEADER);
+    header.biWidth = static_cast<LONG>(width);
+
+    // Negative height indicates top-down pixel ordering.
+    header.biHeight = -static_cast<LONG>(height);
+
+    header.biPlanes = 1;
+    header.biBitCount = 32;
+    header.biCompression = BI_RGB;
+    header.biSizeImage = static_cast<DWORD>(imageSize);
+
+    std::memcpy(memory, &header, sizeof(header));
+
+    // Read back the GPU bitmap.
+    D2D1_MAPPED_RECT mapped = {};
+
+    hr = readbackBitmap->Map(
+        D2D1_MAP_OPTIONS_READ, &mapped);
+
+    if (SUCCEEDED(hr))
+    {
+        BYTE* destination =
+            static_cast<BYTE*>(memory) + sizeof(header);
+
+        for (UINT32 y = 0; y < height; ++y)
+        {
+            std::memcpy(
+                destination + static_cast<SIZE_T>(y) * stride,
+                mapped.bits + static_cast<SIZE_T>(y) * mapped.pitch,
+                stride);
+        }
+
+        readbackBitmap->Unmap();
+    }
+
+    ::GlobalUnlock(hMemory);
+
+    // GPU resources are no longer needed.
+    UnlockRenderTarget();
+
+    if (FAILED(hr))
+    {
+        ::GlobalFree(hMemory);
+        return;
+    }
+
+    // Transfer ownership to the Windows clipboard.
+    if (!::OpenClipboard(m_hWnd))
+    {
+        ::GlobalFree(hMemory);
+        return;
+    }
+
+    if (::EmptyClipboard() &&
+        ::SetClipboardData(CF_DIB, hMemory))
+    {
+        // Clipboard now owns hMemory.
+        hMemory = nullptr;
+    }
+
+    ::CloseClipboard();
+
+    if (hMemory)
+        ::GlobalFree(hMemory);
 }

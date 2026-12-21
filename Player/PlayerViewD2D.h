@@ -66,4 +66,5 @@ private:
 public:
     afx_msg void OnDropFiles(HDROP hDropInfo);
     afx_msg void OnEditPaste();
+    afx_msg void OnEditCopy();
 };
