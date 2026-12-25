@@ -1,4 +1,4 @@
-
+﻿
 // Player.cpp : Defines the class behaviors for the application.
 //
 
@@ -12,6 +12,7 @@
 #include "PlayerDoc.h"
 #include "PlayerView.h"
 #include "PlayerViewD2D.h"
+#include "PlayerViewD3D11.h"
 
 #include "I420Effect.h"
 
@@ -123,6 +124,7 @@ class PlayerCommandLineInfo : public CCommandLineInfo
 public:
     bool m_bCheckPython = false;
     bool m_bUseDirect2D = false;
+    bool m_bUseDirect3D11 = false;
 private:
     void ParseParam(const TCHAR* pszParam, BOOL bFlag, BOOL bLast) override
     {
@@ -134,6 +136,10 @@ private:
             }
             if (_tcsicmp(pszParam, _T("d2d")) == 0) {
                 m_bUseDirect2D = true;
+                return;
+            }
+            if (_tcsicmp(pszParam, _T("d3d11")) == 0) {
+                m_bUseDirect3D11 = true;
                 return;
             }
         }
@@ -217,7 +223,7 @@ BOOL CPlayerApp::InitInstance()
         AsyncGetUrlUnderMouseCursor();
     }
 
-    if (cmdInfo.m_bUseDirect2D)
+    if (cmdInfo.m_bUseDirect2D && !cmdInfo.m_bUseDirect3D11)
     {
         CComQIPtr<ID2D1Factory1> factory(AfxGetD2DState()->GetDirect2dFactory());
         if (!factory)
@@ -261,9 +267,11 @@ BOOL CPlayerApp::InitInstance()
         IDR_MAINFRAME,
         RUNTIME_CLASS(CPlayerDoc),
         RUNTIME_CLASS(CMainFrame),       // main SDI frame window
-        cmdInfo.m_bUseDirect2D 
-            ? RUNTIME_CLASS(CPlayerViewD2D)
-            : RUNTIME_CLASS(CPlayerView));
+        cmdInfo.m_bUseDirect3D11
+            ? RUNTIME_CLASS(CPlayerViewD3D11)
+            : (cmdInfo.m_bUseDirect2D
+                ? RUNTIME_CLASS(CPlayerViewD2D)
+                : RUNTIME_CLASS(CPlayerView)));
     if (!pDocTemplate) {
         return FALSE;
     }
