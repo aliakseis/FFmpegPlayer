@@ -117,10 +117,13 @@ class FFmpegDecoder final : public IFrameDecoder, public IAudioPlayerCallback
         m_decoderListener = listener;
     }
 
-    void setNativeWindowHandle(void* handle)
+    void setNativeWindowHandle(void* handle) override
     {
         m_nativeWindowHandle = handle;
     }
+
+    void SetD3D11Device(void* device) override;
+    void releaseFrameLease(void* lease) override;
 
     bool getFrameRenderingData(FrameRenderingData* data) override;
 
@@ -293,6 +296,8 @@ class FFmpegDecoder final : public IFrameDecoder, public IAudioPlayerCallback
     SwsContext* m_imageCovertContext;
     AVPixelFormat m_pixelFormat;
     bool m_allowDirect3dData;
+    AVBufferRef* m_d3d11HwDeviceContext = nullptr;
+    bool m_useD3D11Renderer = false;
 
     // Video and audio queues
     enum

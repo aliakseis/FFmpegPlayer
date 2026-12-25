@@ -287,7 +287,11 @@ bool frameToImage(
     }
 
     if (videoFrame->format == pixelFormat
-        || videoFrame->format == AV_PIX_FMT_DXVA2_VLD)
+        || videoFrame->format == AV_PIX_FMT_DXVA2_VLD
+#ifdef _WIN32
+        || videoFrame->format == AV_PIX_FMT_D3D11
+#endif
+        )
     {
         std::swap(videoFrame, videoFrameData.m_image);
     }

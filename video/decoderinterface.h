@@ -14,6 +14,7 @@
 
 struct IDirect3DDevice9;
 struct IDirect3DSurface9;
+struct ID3D11Texture2D;
 
 struct IFrameDecoder;
 
@@ -28,7 +29,14 @@ struct FrameRenderingData
     int aspectDen;          // Denominator of aspect ratio
 
     IDirect3DDevice9* d3d9device{};   // Direct3D device interface
-    IDirect3DSurface9* surface{};     // Direct3D surface for rendering
+    IDirect3DSurface9* surface{};     // Direct3D 9 surface for rendering
+
+    // Direct3D 11 hardware frame (AV_PIX_FMT_D3D11). The decoder owns the
+    // frame until RELEASE_FRAME; a renderer retaining it must AddRef texture.
+    ID3D11Texture2D* d3d11Texture{};
+    unsigned int d3d11Subresource{};
+    int d3d11Format{};
+    void* frameLease{}; // Optional decoder-owned reference that pins a hardware surface.
 };
 
 // Interface for listening to frame updates
@@ -129,6 +137,11 @@ struct IFrameDecoder
     virtual void setDecoderListener(FrameDecoderListener* listener) = 0;
 
     virtual void setNativeWindowHandle(void* handle) = 0;
+
+    // Optional renderer-provided D3D11 device. The default keeps existing
+    // decoders and views source-compatible. A decoder may use it for D3D11VA.
+    virtual void SetD3D11Device(void* /*device*/) {}
+    virtual void releaseFrameLease(void* /*lease*/) {}
 
     // Retrieve rendering data
     virtual bool getFrameRenderingData(FrameRenderingData* data) = 0;
