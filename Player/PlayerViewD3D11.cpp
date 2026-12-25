@@ -280,6 +280,7 @@ void CPlayerViewD3D11::ReleaseVideoTextures()
     m_yTexture.Reset(); m_uTexture.Reset(); m_vTexture.Reset();
     m_hwTexture.Reset();
     m_videoWidth = m_videoHeight = 0;
+    m_hwUvScaleX = m_hwUvScaleY = 1.f;
     m_hasFrame = false;
     m_isHardwareFrame = false;
     m_hwFormat = DXGI_FORMAT_UNKNOWN;
@@ -287,12 +288,15 @@ void CPlayerViewD3D11::ReleaseVideoTextures()
     m_yData.clear(); m_uData.clear(); m_vData.clear();
 }
 
-bool CPlayerViewD3D11::CreateHardwareViews(ID3D11Texture2D* texture, UINT arraySlice, DXGI_FORMAT format)
+bool CPlayerViewD3D11::CreateHardwareViews(ID3D11Texture2D* texture, UINT arraySlice,
+    DXGI_FORMAT format, UINT visibleWidth, UINT visibleHeight)
 {
     if (!texture) return false;
     D3D11_TEXTURE2D_DESC td{};
     texture->GetDesc(&td);
-    if (arraySlice >= td.ArraySize || td.Width == 0 || td.Height == 0)
+    if (arraySlice >= td.ArraySize || td.Width == 0 || td.Height == 0 ||
+        visibleWidth == 0 || visibleHeight == 0 ||
+        visibleWidth > td.Width || visibleHeight > td.Height)
         return false;
 
     DXGI_FORMAT yFormat = DXGI_FORMAT_UNKNOWN;
@@ -351,8 +355,12 @@ bool CPlayerViewD3D11::CreateHardwareViews(ID3D11Texture2D* texture, UINT arrayS
     m_uvView = std::move(uvView);
     m_uView.Reset(); m_vView.Reset();
     m_yTexture.Reset(); m_uTexture.Reset(); m_vTexture.Reset();
-    m_videoWidth = td.Width;
-    m_videoHeight = td.Height;
+    // D3D11VA surfaces can be aligned/padded. Use AVFrame dimensions for
+    // display geometry and crop shader coordinates to the visible frame.
+    m_videoWidth = visibleWidth;
+    m_videoHeight = visibleHeight;
+    m_hwUvScaleX = static_cast<float>(visibleWidth) / static_cast<float>(td.Width);
+    m_hwUvScaleY = static_cast<float>(visibleHeight) / static_cast<float>(td.Height);
     m_hwFormat = format;
     m_hwArraySlice = arraySlice;
     m_isHardwareFrame = true;
@@ -380,6 +388,7 @@ bool CPlayerViewD3D11::CreateVideoTextures(UINT width, UINT height)
         ReleaseVideoTextures(); return false;
     }
     m_videoWidth = width; m_videoHeight = height;
+    m_hwUvScaleX = m_hwUvScaleY = 1.f;
     m_isHardwareFrame = false;
     m_hwTexture.Reset(); m_uvView.Reset();
     return true;
@@ -405,7 +414,8 @@ void CPlayerViewD3D11::updateFrame()
     if (data.d3d11Texture)
     {
         const auto format = static_cast<DXGI_FORMAT>(data.d3d11Format);
-        if (!CreateHardwareViews(data.d3d11Texture, data.d3d11Subresource, format)) {
+        if (!CreateHardwareViews(data.d3d11Texture, data.d3d11Subresource, format,
+            static_cast<UINT>(data.width), static_cast<UINT>(data.height))) {
             if (data.frameLease) decoder->releaseFrameLease(data.frameLease);
             return;
         }
@@ -514,7 +524,8 @@ void CPlayerViewD3D11::RenderFrame()
     }
     m_context->UpdateSubresource(m_vertexBuffer.Get(), 0, nullptr, vertices, 0, 0);
     VideoConstants cb{};
-    cb.uvTransform[0] = cb.uvTransform[1] = 1.f;
+    cb.uvTransform[0] = m_isHardwareFrame ? m_hwUvScaleX : 1.f;
+    cb.uvTransform[1] = m_isHardwareFrame ? m_hwUvScaleY : 1.f;
     cb.formatFlags[0] = m_isHardwareFrame ? 1.f : 0.f;
     m_context->UpdateSubresource(m_constantBuffer.Get(), 0, nullptr, &cb, 0, 0);
     ID3D11Buffer* cbuffer = m_constantBuffer.Get();

@@ -45,7 +45,8 @@ private:
     bool CreateDeviceAndSwapChain();
     bool CreateShaders();
     bool CreateVideoTextures(UINT width, UINT height);
-    bool CreateHardwareViews(ID3D11Texture2D* texture, UINT arraySlice, DXGI_FORMAT format);
+    bool CreateHardwareViews(ID3D11Texture2D* texture, UINT arraySlice, DXGI_FORMAT format,
+        UINT visibleWidth, UINT visibleHeight);
     void ReleaseVideoTextures();
     void ResizeSwapChain(int width, int height);
     void RenderFrame();
@@ -75,6 +76,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_subtitleView;
     UINT m_videoWidth = 0;
     UINT m_videoHeight = 0;
+    // Visible frame dimensions can be smaller than the aligned D3D11VA texture.
+    float m_hwUvScaleX = 1.f;
+    float m_hwUvScaleY = 1.f;
     int m_aspectNum = 1;
     int m_aspectDen = 1;
     bool m_hasFrame = false;
