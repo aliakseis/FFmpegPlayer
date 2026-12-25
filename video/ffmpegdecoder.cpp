@@ -1,4 +1,4 @@
-﻿#include "ffmpegdecoder.h"
+#include "ffmpegdecoder.h"
 
 #include <climits>
 #include <cstdint>
@@ -8,6 +8,15 @@
 #include "subtitles.h"
 #include "decoderiocontext.h"
 #include "averror.h"
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <d3d11.h>
+extern "C" {
+#include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_d3d11va.h>
+}
+#endif
 
 #include <boost/chrono.hpp>
 #include <memory>
@@ -215,7 +224,11 @@ FFmpegDecoder::FFmpegDecoder(std::unique_ptr<IAudioPlayer> audioPlayer)
     avformat_network_init();
 }
 
-FFmpegDecoder::~FFmpegDecoder() { close(); }
+FFmpegDecoder::~FFmpegDecoder()
+{
+    close();
+    av_buffer_unref(&m_d3d11HwDeviceContext);
+}
 
 void FFmpegDecoder::resetVariables()
 {
@@ -725,18 +738,83 @@ bool FFmpegDecoder::resetVideoProcessing()
             m_videoCodecContext->coded_width = m_videoCodecContext->width;
             m_videoCodecContext->coded_height = m_videoCodecContext->height;
 
-            m_videoCodecContext->thread_count = 1;  // Multithreading is apparently not compatible with hardware decoding
-
-            if (dxva2_init(m_videoCodecContext, m_nativeWindowHandle) >= 0)
+#ifdef _WIN32
+            if (m_useD3D11Renderer)
             {
-#if LIBAVCODEC_VERSION_MAJOR < 59
-                m_videoCodecContext->thread_safe_callbacks = 1;
-#endif
+                // Prefer D3D11VA on this view. The format callback falls back
+                // to a software format when D3D11VA is not offered.
+                if (m_d3d11HwDeviceContext)
+                    m_videoCodecContext->hw_device_ctx = av_buffer_ref(m_d3d11HwDeviceContext);
+                if (m_videoCodecContext->hw_device_ctx)
+                {
+                    m_videoCodecContext->get_format = [](AVCodecContext* codecContext, const AVPixelFormat* formats) -> AVPixelFormat
+                    {
+                        for (const AVPixelFormat* p = formats; *p != AV_PIX_FMT_NONE; ++p)
+                        {
+                            if (*p != AV_PIX_FMT_D3D11)
+                                continue;
+
+                            // Configure the frames pool rather than the device context:
+                            // BindFlags belongs to AVD3D11VAFramesContext in older FFmpeg
+                            // releases, and to the device context only in newer releases.
+                            AVBufferRef* framesRef = nullptr;
+                            if (avcodec_get_hw_frames_parameters(codecContext,
+                                    codecContext->hw_device_ctx, AV_PIX_FMT_D3D11,
+                                    &framesRef) >= 0 && framesRef)
+                            {
+                                // AVBufferRef::data is exposed as uint8_t* by FFmpeg's
+                                // public API; it points to the AVHWFramesContext here.
+                                auto* framesContext = reinterpret_cast<AVHWFramesContext*>(framesRef->data);
+                                auto* d3d11Frames = static_cast<AVD3D11VAFramesContext*>(framesContext->hwctx);
+                                d3d11Frames->BindFlags |= D3D11_BIND_SHADER_RESOURCE;
+                                if (av_hwframe_ctx_init(framesRef) >= 0)
+                                {
+                                    av_buffer_unref(&codecContext->hw_frames_ctx);
+                                    codecContext->hw_frames_ctx = framesRef;
+                                    return AV_PIX_FMT_D3D11;
+                                }
+                                av_buffer_unref(&framesRef);
+                            }
+
+                            // If a shader-readable D3D11 pool cannot be created,
+                            // let the codec select a software format instead.
+                            break;
+                        }
+                        for (const AVPixelFormat* p = formats; *p != AV_PIX_FMT_NONE; ++p)
+                        {
+                            const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(*p);
+                            if (desc && !(desc->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
+                                codecContext->thread_count = 2;
+                                codecContext->flags2 |= AV_CODEC_FLAG2_FAST;
+                                return *p;
+                            }
+                        }
+                        return formats[0];
+                    };
+                    m_videoCodecContext->thread_count = 1;
+                }
+                else
+                {
+                    m_videoCodecContext->thread_count = 2;
+                    m_videoCodecContext->flags2 |= AV_CODEC_FLAG2_FAST;
+                }
             }
             else
+#endif
             {
-                m_videoCodecContext->thread_count = 2;
-                m_videoCodecContext->flags2 |= AV_CODEC_FLAG2_FAST;
+                // Existing views retain the original DXVA2 behavior.
+                m_videoCodecContext->thread_count = 1;
+                if (dxva2_init(m_videoCodecContext, m_nativeWindowHandle) >= 0)
+                {
+#if LIBAVCODEC_VERSION_MAJOR < 59
+                    m_videoCodecContext->thread_safe_callbacks = 1;
+#endif
+                }
+                else
+                {
+                    m_videoCodecContext->thread_count = 2;
+                    m_videoCodecContext->flags2 |= AV_CODEC_FLAG2_FAST;
+                }
             }
         }
         else
@@ -755,9 +833,31 @@ bool FFmpegDecoder::resetVideoProcessing()
     // Open codec
         if (avcodec_open2(m_videoCodecContext, m_videoCodec, nullptr) < 0)
         {
+#ifdef _WIN32
+            // A driver may expose D3D11VA but fail to initialize a particular
+            // codec/profile. Retry with a fresh software-only context.
+            if (m_useD3D11Renderer)
+            {
+                CHANNEL_LOG(ffmpeg_opening) << "D3D11VA codec initialization failed; retrying with software decoding";
+                avcodec_free_context(&m_videoCodecContext);
+                m_videoCodecContext = avcodec_alloc_context3(nullptr);
+                if (!m_videoCodecContext ||
+                    avcodec_parameters_to_context(m_videoCodecContext, m_videoStream->codecpar) < 0)
+                    return false;
+                m_videoCodecContext->pkt_timebase = m_videoStream->time_base;
+                m_videoCodecContext->codec_id = m_videoCodec->id;
+                m_videoCodecContext->thread_count = 2;
+                m_videoCodecContext->flags2 |= AV_CODEC_FLAG2_FAST;
+                if (avcodec_open2(m_videoCodecContext, m_videoCodec, nullptr) >= 0)
+                    goto video_codec_opened;
+            }
+#endif
             assert(false && "Error on codec opening");
             return false;  // Could not open codec
         }
+#ifdef _WIN32
+video_codec_opened:
+#endif
 
         // this may be a valid case
         //if (m_videoCodecContext->width <= 0 || m_videoCodecContext->height <= 0)
@@ -887,6 +987,44 @@ void FFmpegDecoder::setVolume(double volume)
 
 double FFmpegDecoder::volume() const { return m_audioPlayer->GetVolume(); }
 
+void FFmpegDecoder::SetD3D11Device(void* device)
+{
+#ifdef _WIN32
+    av_buffer_unref(&m_d3d11HwDeviceContext);
+    m_useD3D11Renderer = device != nullptr;
+    if (!device)
+        return;
+
+    AVBufferRef* hwDevice = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
+    if (!hwDevice)
+        return;
+
+    auto* hwDeviceContext = reinterpret_cast<AVHWDeviceContext*>(hwDevice->data);
+    auto* d3d11Context = static_cast<AVD3D11VADeviceContext*>(hwDeviceContext->hwctx);
+    d3d11Context->device = static_cast<ID3D11Device*>(device);
+    d3d11Context->device->AddRef(); // AVHWDeviceContext releases this reference.
+
+    if (av_hwdevice_ctx_init(hwDevice) < 0)
+    {
+        av_buffer_unref(&hwDevice);
+        return;
+    }
+    m_d3d11HwDeviceContext = hwDevice;
+#else
+    (void)device;
+#endif
+}
+
+void FFmpegDecoder::releaseFrameLease(void* lease)
+{
+#ifdef _WIN32
+    AVFrame* frame = static_cast<AVFrame*>(lease);
+    av_frame_free(&frame);
+#else
+    (void)lease;
+#endif
+}
+
 void FFmpegDecoder::SetFrameFormat(FrameFormat format, bool allowDirect3dData)
 { 
     static_assert(PIX_FMT_YUV420P == AV_PIX_FMT_YUV420P, "FrameFormat and AVPixelFormat values must coincide.");
@@ -975,6 +1113,8 @@ bool FFmpegDecoder::seekByPercent(double percent)
 
 bool FFmpegDecoder::getFrameRenderingData(FrameRenderingData *data)
 {
+    if (!data) return false;
+    *data = {};
     if (!m_frameDisplayingRequested || m_mainParseThreads.empty() || m_videoResetting)
     {
         return false;
@@ -990,12 +1130,22 @@ bool FFmpegDecoder::getFrameRenderingData(FrameRenderingData *data)
     {
         data->d3d9device = get_device(m_videoCodecContext);
         auto surface = static_cast<IDirect3DSurface9*>(static_cast<void*>(current_frame.m_image->data[3]));
-        if (surface == nullptr)
-        {
-            return false;
-        }
+        if (surface == nullptr) return false;
         data->surface = surface;
     }
+#ifdef _WIN32
+    else if (current_frame.m_image->format == AV_PIX_FMT_D3D11)
+    {
+        data->d3d11Texture = reinterpret_cast<ID3D11Texture2D*>(current_frame.m_image->data[0]);
+        data->d3d11Subresource = static_cast<unsigned int>(reinterpret_cast<intptr_t>(current_frame.m_image->data[1]));
+        if (!data->d3d11Texture) return false;
+        D3D11_TEXTURE2D_DESC desc{};
+        data->d3d11Texture->GetDesc(&desc);
+        data->d3d11Format = static_cast<int>(desc.Format);
+        data->frameLease = av_frame_clone(current_frame.m_image.get());
+        if (!data->frameLease) return false;
+    }
+#endif
 #endif
 
     data->image = current_frame.m_image->data;
@@ -1294,6 +1444,21 @@ void FFmpegDecoder::handleDirect3dData(AVFrame* videoFrame, bool forceConversion
         dxva2_retrieve_data(m_videoCodecContext, videoFrame);
         assert(videoFrame->format != AV_PIX_FMT_DXVA2_VLD);
     }
+#ifdef _WIN32
+    if ((forceConversion || !m_allowDirect3dData) && videoFrame->format == AV_PIX_FMT_D3D11)
+    {
+        AVFrame* transferred = av_frame_alloc();
+        if (!transferred) return;
+        const int ret = av_hwframe_transfer_data(transferred, videoFrame, 0);
+        if (ret >= 0)
+        {
+            av_frame_copy_props(transferred, videoFrame);
+            av_frame_unref(videoFrame);
+            av_frame_move_ref(videoFrame, transferred);
+        }
+        av_frame_free(&transferred);
+    }
+#endif
 #endif
 }
 

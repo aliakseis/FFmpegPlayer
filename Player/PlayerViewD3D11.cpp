@@ -6,10 +6,19 @@
 #include "decoderinterface.h"
 
 #include <d3dcompiler.h>
+#include <d3d10.h>
+#include <d3d11_1.h>
+#include <d3d11_3.h>
+#include <gdiplus.h>
 #include <algorithm>
 #include <array>
 #include <limits>
 #include <cstring>
+#include <cstdlib>
+#include <mutex>
+#include <memory>
+
+#pragma comment(lib, "gdiplus.lib")
 
 #ifdef _DEBUG
 #define new DEBUG_NEW
@@ -20,28 +29,49 @@ enum { WM_DRAW_FRAME_D3D11 = WM_USER + 111 };
 namespace
 {
 struct Vertex { float x, y, u, v; };
-struct VideoConstants { float uvTransform[4]; };
+struct VideoConstants { float uvTransform[4]; float formatFlags[4]; };
 
 const char* g_shader = R"(
 Texture2D YTex : register(t0);
 Texture2D UTex : register(t1);
 Texture2D VTex : register(t2);
+Texture2D UVTex : register(t3);
 SamplerState LinearSampler : register(s0);
-cbuffer VideoCB : register(b0) { float4 uvTransform; };
+cbuffer VideoCB : register(b0) { float4 uvTransform; float4 formatFlags; };
 struct VSIn { float2 pos : POSITION; float2 uv : TEXCOORD0; };
 struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
 VSOut VSMain(VSIn i) { VSOut o; o.pos=float4(i.pos,0,1); o.uv=i.uv; return o; }
 float4 PSMain(VSOut i) : SV_TARGET {
     float2 uv = i.uv * uvTransform.xy + uvTransform.zw;
     float y = YTex.Sample(LinearSampler, uv).r;
-    float u = UTex.Sample(LinearSampler, uv).r - 0.5;
-    float v = VTex.Sample(LinearSampler, uv).r - 0.5;
+    float u, v;
+    if (formatFlags.x > 0.5) {
+        float2 chroma = UVTex.Sample(LinearSampler, uv).rg;
+        u = chroma.r - 0.5;
+        v = chroma.g - 0.5;
+    } else {
+        u = UTex.Sample(LinearSampler, uv).r - 0.5;
+        v = VTex.Sample(LinearSampler, uv).r - 0.5;
+    }
     y = 1.16438356 * (y - 0.0625);
     return float4(saturate(y + 1.59602678*v),
                   saturate(y - 0.39176229*u - 0.81296764*v),
                   saturate(y + 2.01723214*u), 1.0);
 }
+float4 PSOverlay(VSOut i) : SV_TARGET {
+    return UVTex.Sample(LinearSampler, i.uv);
+}
 )";
+
+void EnsureGdiPlus()
+{
+    static std::once_flag once;
+    static ULONG_PTR token = 0;
+    std::call_once(once, [] {
+        Gdiplus::GdiplusStartupInput input;
+        Gdiplus::GdiplusStartup(&token, &input, nullptr);
+    });
+}
 }
 
 class FrameListenerD3D11 final : public IFrameListener
@@ -82,8 +112,12 @@ CPlayerViewD3D11::CPlayerViewD3D11()
 
 CPlayerViewD3D11::~CPlayerViewD3D11()
 {
-    if (m_pDocument && GetDocument()->getFrameDecoder())
-        GetDocument()->getFrameDecoder()->setFrameListener(nullptr);
+    if (m_pDocument && GetDocument()->getFrameDecoder()) {
+        auto* decoder = GetDocument()->getFrameDecoder();
+        decoder->setFrameListener(nullptr);
+        if (m_frameLease) decoder->releaseFrameLease(m_frameLease);
+        m_frameLease = nullptr;
+    }
 }
 
 CPlayerDoc* CPlayerViewD3D11::GetDocument() const
@@ -110,9 +144,9 @@ int CPlayerViewD3D11::OnCreate(LPCREATESTRUCT createStruct)
     auto* decoder = GetDocument()->getFrameDecoder();
     decoder->setFrameListener(m_frameListener.get());
     decoder->setNativeWindowHandle(m_hWnd);
-    // Ask the decoder for CPU-visible YUV420P frames. Its existing DXVA2
-    // decoder remains enabled and will read back only when necessary.
-    decoder->SetFrameFormat(IFrameDecoder::PIX_FMT_YUV420P, false);
+    decoder->SetD3D11Device(m_device.Get());
+    // Keep hardware D3D11 frames on the GPU. Software frames remain YUV420P.
+    decoder->SetFrameFormat(IFrameDecoder::PIX_FMT_YUV420P, true);
     DragAcceptFiles();
     return 0;
 }
@@ -134,7 +168,7 @@ bool CPlayerViewD3D11::CreateDeviceAndSwapChain()
     desc.Windowed = TRUE;
     desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 
-    UINT flags = 0;
+    UINT flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
 #ifdef _DEBUG
     flags |= D3D11_CREATE_DEVICE_DEBUG;
 #endif
@@ -156,7 +190,21 @@ bool CPlayerViewD3D11::CreateDeviceAndSwapChain()
             flags, levels + 1, ARRAYSIZE(levels) - 1, D3D11_SDK_VERSION, &desc,
             &m_swapChain, &m_device, &obtained, &m_context);
     }
+    if (FAILED(hr)) {
+        // Rendering can still operate without video decode support; the
+        // decoder will then select its software path.
+        flags &= ~D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            flags, levels + 1, ARRAYSIZE(levels) - 1, D3D11_SDK_VERSION, &desc,
+            &m_swapChain, &m_device, &obtained, &m_context);
+    }
     if (FAILED(hr)) return false;
+
+    // FFmpeg and the UI renderer share the immediate context. Enable D3D11's
+    // multithread protection so their calls are serialized by the runtime.
+    Microsoft::WRL::ComPtr<ID3D10Multithread> multithread;
+    if (SUCCEEDED(m_device.As(&multithread)))
+        multithread->SetMultithreadProtected(TRUE);
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> backBuffer;
     hr = m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
@@ -174,8 +222,13 @@ bool CPlayerViewD3D11::CreateShaders()
     hr = D3DCompile(g_shader, strlen(g_shader), nullptr, nullptr, nullptr,
         "PSMain", "ps_4_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, &ps, &errors);
     if (FAILED(hr)) return false;
+    Microsoft::WRL::ComPtr<ID3DBlob> overlayPs;
+    hr = D3DCompile(g_shader, strlen(g_shader), nullptr, nullptr, nullptr,
+        "PSOverlay", "ps_4_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, &overlayPs, &errors);
+    if (FAILED(hr)) return false;
     if (FAILED(m_device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &m_vertexShader)) ||
-        FAILED(m_device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &m_pixelShader)))
+        FAILED(m_device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &m_pixelShader)) ||
+        FAILED(m_device->CreatePixelShader(overlayPs->GetBufferPointer(), overlayPs->GetBufferSize(), nullptr, &m_overlayPixelShader)))
         return false;
 
     D3D11_INPUT_ELEMENT_DESC elements[] = {
@@ -203,16 +256,108 @@ bool CPlayerViewD3D11::CreateShaders()
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     sd.MaxLOD = D3D11_FLOAT32_MAX;
-    return SUCCEEDED(m_device->CreateSamplerState(&sd, &m_sampler));
+    if (FAILED(m_device->CreateSamplerState(&sd, &m_sampler))) return false;
+
+    D3D11_BLEND_DESC blend{};
+    auto& rt = blend.RenderTarget[0];
+    rt.BlendEnable = TRUE;
+    rt.SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    rt.DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    rt.BlendOp = D3D11_BLEND_OP_ADD;
+    rt.SrcBlendAlpha = D3D11_BLEND_ONE;
+    rt.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    if (FAILED(m_device->CreateBlendState(&blend, &m_alphaBlend))) return false;
+    D3D11_QUERY_DESC queryDesc{};
+    queryDesc.Query = D3D11_QUERY_EVENT;
+    return SUCCEEDED(m_device->CreateQuery(&queryDesc, &m_frameCompleteQuery));
 }
 
 void CPlayerViewD3D11::ReleaseVideoTextures()
 {
-    m_yView.Reset(); m_uView.Reset(); m_vView.Reset();
+    m_yView.Reset(); m_uView.Reset(); m_vView.Reset(); m_uvView.Reset();
     m_yTexture.Reset(); m_uTexture.Reset(); m_vTexture.Reset();
+    m_hwTexture.Reset();
     m_videoWidth = m_videoHeight = 0;
     m_hasFrame = false;
+    m_isHardwareFrame = false;
+    m_hwFormat = DXGI_FORMAT_UNKNOWN;
+    m_hwArraySlice = 0;
     m_yData.clear(); m_uData.clear(); m_vData.clear();
+}
+
+bool CPlayerViewD3D11::CreateHardwareViews(ID3D11Texture2D* texture, UINT arraySlice, DXGI_FORMAT format)
+{
+    if (!texture) return false;
+    D3D11_TEXTURE2D_DESC td{};
+    texture->GetDesc(&td);
+    if (arraySlice >= td.ArraySize || td.Width == 0 || td.Height == 0)
+        return false;
+
+    DXGI_FORMAT yFormat = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT uvFormat = DXGI_FORMAT_UNKNOWN;
+    if (format == DXGI_FORMAT_NV12) {
+        yFormat = DXGI_FORMAT_R8_UNORM;
+        uvFormat = DXGI_FORMAT_R8G8_UNORM;
+    } else if (format == DXGI_FORMAT_P010 || format == DXGI_FORMAT_P016) {
+        yFormat = DXGI_FORMAT_R16_UNORM;
+        uvFormat = DXGI_FORMAT_R16G16_UNORM;
+    } else {
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> yView, uvView;
+    Microsoft::WRL::ComPtr<ID3D11Device3> device3;
+    if (SUCCEEDED(m_device.As(&device3)))
+    {
+        // D3D11.3 exposes the NV12/P010 planes explicitly through PlaneSlice.
+        D3D11_SHADER_RESOURCE_VIEW_DESC1 yDesc{};
+        yDesc.Format = yFormat;
+        yDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+        yDesc.Texture2DArray.MostDetailedMip = 0;
+        yDesc.Texture2DArray.MipLevels = 1;
+        yDesc.Texture2DArray.FirstArraySlice = arraySlice;
+        yDesc.Texture2DArray.ArraySize = 1;
+        yDesc.Texture2DArray.PlaneSlice = 0;
+        D3D11_SHADER_RESOURCE_VIEW_DESC1 uvDesc = yDesc;
+        uvDesc.Format = uvFormat;
+        uvDesc.Texture2DArray.PlaneSlice = 1;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView1> yView1, uvView1;
+        if (FAILED(device3->CreateShaderResourceView1(texture, &yDesc, &yView1)) ||
+            FAILED(device3->CreateShaderResourceView1(texture, &uvDesc, &uvView1)))
+            return false;
+        yView = yView1.Get();
+        uvView = uvView1.Get();
+    }
+    else
+    {
+        D3D11_SHADER_RESOURCE_VIEW_DESC yDesc{};
+        yDesc.Format = yFormat;
+        yDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+        yDesc.Texture2DArray.MostDetailedMip = 0;
+        yDesc.Texture2DArray.MipLevels = 1;
+        yDesc.Texture2DArray.FirstArraySlice = arraySlice;
+        yDesc.Texture2DArray.ArraySize = 1;
+        D3D11_SHADER_RESOURCE_VIEW_DESC uvDesc = yDesc;
+        uvDesc.Format = uvFormat;
+        if (FAILED(m_device->CreateShaderResourceView(texture, &yDesc, &yView)) ||
+            FAILED(m_device->CreateShaderResourceView(texture, &uvDesc, &uvView)))
+            return false;
+    }
+
+    m_hwTexture = texture;
+    m_yView = std::move(yView);
+    m_uvView = std::move(uvView);
+    m_uView.Reset(); m_vView.Reset();
+    m_yTexture.Reset(); m_uTexture.Reset(); m_vTexture.Reset();
+    m_videoWidth = td.Width;
+    m_videoHeight = td.Height;
+    m_hwFormat = format;
+    m_hwArraySlice = arraySlice;
+    m_isHardwareFrame = true;
+    m_yData.clear(); m_uData.clear(); m_vData.clear();
+    return true;
 }
 
 bool CPlayerViewD3D11::CreateVideoTextures(UINT width, UINT height)
@@ -235,20 +380,49 @@ bool CPlayerViewD3D11::CreateVideoTextures(UINT width, UINT height)
         ReleaseVideoTextures(); return false;
     }
     m_videoWidth = width; m_videoHeight = height;
+    m_isHardwareFrame = false;
+    m_hwTexture.Reset(); m_uvView.Reset();
     return true;
 }
 
 void CPlayerViewD3D11::updateFrame()
 {
     FrameRenderingData data{};
-    if (!GetDocument()->getFrameDecoder()->getFrameRenderingData(&data) ||
-        !data.image || !data.image[0] || !data.image[1] || !data.image[2] ||
-        data.width <= 0 || data.height <= 0 || (data.width & 1) || (data.height & 1))
+    auto* decoder = GetDocument()->getFrameDecoder();
+    if (!decoder->getFrameRenderingData(&data))
         return;
+    if (data.width <= 0 || data.height <= 0) {
+        if (data.frameLease) decoder->releaseFrameLease(data.frameLease);
+        return;
+    }
 
     CSingleLock lock(&m_csFrame, TRUE);
-    if (!m_device) return;
-    if (m_videoWidth != static_cast<UINT>(data.width) || m_videoHeight != static_cast<UINT>(data.height)) {
+    if (!m_device) {
+        if (data.frameLease) decoder->releaseFrameLease(data.frameLease);
+        return;
+    }
+
+    if (data.d3d11Texture)
+    {
+        const auto format = static_cast<DXGI_FORMAT>(data.d3d11Format);
+        if (!CreateHardwareViews(data.d3d11Texture, data.d3d11Subresource, format)) {
+            if (data.frameLease) decoder->releaseFrameLease(data.frameLease);
+            return;
+        }
+        if (m_frameLease) decoder->releaseFrameLease(m_frameLease);
+        m_frameLease = data.frameLease;
+        m_aspectNum = data.aspectNum > 0 ? data.aspectNum : 1;
+        m_aspectDen = data.aspectDen > 0 ? data.aspectDen : 1;
+        m_hasFrame = true;
+        return;
+    }
+    if (data.frameLease) decoder->releaseFrameLease(data.frameLease);
+
+    if (!data.image || !data.image[0] || !data.image[1] || !data.image[2] ||
+        (data.width & 1) || (data.height & 1))
+        return;
+
+    if (m_videoWidth != static_cast<UINT>(data.width) || m_videoHeight != static_cast<UINT>(data.height) || m_isHardwareFrame) {
         if (!CreateVideoTextures(data.width, data.height)) return;
     }
     const UINT w = static_cast<UINT>(data.width), h = static_cast<UINT>(data.height);
@@ -263,11 +437,15 @@ void CPlayerViewD3D11::updateFrame()
         memcpy(m_uData.data() + static_cast<size_t>(row) * (w / 2), data.image[1] + static_cast<size_t>(row) * data.pitch[1], w / 2);
         memcpy(m_vData.data() + static_cast<size_t>(row) * (w / 2), data.image[2] + static_cast<size_t>(row) * data.pitch[2], w / 2);
     }
-    m_context->UpdateSubresource(m_yTexture.Get(), 0, nullptr, data.image[0], static_cast<UINT>(data.pitch[0]), 0);
-    m_context->UpdateSubresource(m_uTexture.Get(), 0, nullptr, data.image[1], static_cast<UINT>(data.pitch[1]), 0);
-    m_context->UpdateSubresource(m_vTexture.Get(), 0, nullptr, data.image[2], static_cast<UINT>(data.pitch[2]), 0);
+    m_context->UpdateSubresource(m_yTexture.Get(), 0, nullptr, m_yData.data(), w, 0);
+    m_context->UpdateSubresource(m_uTexture.Get(), 0, nullptr, m_uData.data(), w / 2, 0);
+    m_context->UpdateSubresource(m_vTexture.Get(), 0, nullptr, m_vData.data(), w / 2, 0);
     m_aspectNum = data.aspectNum > 0 ? data.aspectNum : 1;
     m_aspectDen = data.aspectDen > 0 ? data.aspectDen : 1;
+    m_isHardwareFrame = false;
+    m_hwTexture.Reset(); m_uvView.Reset();
+    if (m_frameLease) decoder->releaseFrameLease(m_frameLease);
+    m_frameLease = nullptr;
     m_hasFrame = true;
 }
 
@@ -321,8 +499,6 @@ void CPlayerViewD3D11::RenderFrame()
     m_context->VSSetShader(m_vertexShader.Get(), nullptr, 0);
     m_context->PSSetShader(m_pixelShader.Get(), nullptr, 0);
 
-    // Transform texture coordinates rather than geometry so aspect fitting stays
-    // independent of rotation and mirroring.
     const bool mx = GetDocument()->isOrientationMirrorx();
     const bool my = GetDocument()->isOrientationMirrory();
     Vertex vertices[] = {
@@ -337,18 +513,203 @@ void CPlayerViewD3D11::RenderFrame()
         vertex.u = u; vertex.v = v;
     }
     m_context->UpdateSubresource(m_vertexBuffer.Get(), 0, nullptr, vertices, 0, 0);
-    VideoConstants cb{ { 1.f, 1.f, 0.f, 0.f } };
+    VideoConstants cb{};
+    cb.uvTransform[0] = cb.uvTransform[1] = 1.f;
+    cb.formatFlags[0] = m_isHardwareFrame ? 1.f : 0.f;
     m_context->UpdateSubresource(m_constantBuffer.Get(), 0, nullptr, &cb, 0, 0);
     ID3D11Buffer* cbuffer = m_constantBuffer.Get();
     m_context->PSSetConstantBuffers(0, 1, &cbuffer);
-    ID3D11ShaderResourceView* srvs[] = { m_yView.Get(), m_uView.Get(), m_vView.Get() };
-    m_context->PSSetShaderResources(0, 3, srvs);
+    ID3D11ShaderResourceView* srvs[] = { m_yView.Get(), m_uView.Get(), m_vView.Get(), m_uvView.Get() };
+    m_context->PSSetShaderResources(0, 4, srvs);
     ID3D11SamplerState* sampler = m_sampler.Get();
     m_context->PSSetSamplers(0, 1, &sampler);
     m_context->Draw(4, 0);
-    ID3D11ShaderResourceView* nullSrvs[] = { nullptr, nullptr, nullptr };
-    m_context->PSSetShaderResources(0, 3, nullSrvs);
+    ID3D11ShaderResourceView* nullSrvs[] = { nullptr, nullptr, nullptr, nullptr };
+    m_context->PSSetShaderResources(0, 4, nullSrvs);
+
+    CRect client; GetClientRect(&client);
+    const auto subtitle = GetDocument()->getSubtitle();
+    UpdateSubtitleTexture(subtitle, client.Width(), client.Height(), vp);
+    if (m_subtitleView)
+    {
+        D3D11_VIEWPORT full{};
+        full.Width = cw; full.Height = ch; full.MinDepth = 0.f; full.MaxDepth = 1.f;
+        m_context->RSSetViewports(1, &full);
+        const Vertex overlayVertices[] = {
+            { -1.f, -1.f, 0.f, 1.f }, { -1.f, 1.f, 0.f, 0.f },
+            { 1.f, -1.f, 1.f, 1.f }, { 1.f, 1.f, 1.f, 0.f }
+        };
+        m_context->UpdateSubresource(m_vertexBuffer.Get(), 0, nullptr, overlayVertices, 0, 0);
+        m_context->PSSetShader(m_overlayPixelShader.Get(), nullptr, 0);
+        ID3D11ShaderResourceView* overlaySrvs[] = { nullptr, nullptr, nullptr, m_subtitleView.Get() };
+        m_context->PSSetShaderResources(0, 4, overlaySrvs);
+        m_context->OMSetBlendState(m_alphaBlend.Get(), nullptr, 0xffffffff);
+        m_context->Draw(4, 0);
+        m_context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+        ID3D11ShaderResourceView* nullSrvs[] = { nullptr, nullptr, nullptr, nullptr };
+        m_context->PSSetShaderResources(0, 4, nullSrvs);
+    }
+    m_context->End(m_frameCompleteQuery.Get());
     m_swapChain->Present(1, 0);
+    m_context->Flush();
+    // Do not release the AVFrame lease until the GPU has finished sampling
+    // its array slice; otherwise D3D11VA may recycle that slice too early.
+    while (m_context->GetData(m_frameCompleteQuery.Get(), nullptr, 0,
+        D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_FALSE)
+    {
+        if (FAILED(m_device->GetDeviceRemovedReason())) break;
+        Sleep(0);
+    }
+}
+
+void CPlayerViewD3D11::UpdateSubtitleTexture(const std::wstring& subtitle, int width, int height,
+    const D3D11_VIEWPORT& videoViewport)
+{
+    using namespace Gdiplus;
+    if (subtitle.empty() || width <= 0 || height <= 0)
+    {
+        m_subtitleView.Reset(); m_subtitleTexture.Reset();
+        m_cachedSubtitle.clear(); m_subtitleTextureWidth = m_subtitleTextureHeight = 0;
+        m_subtitleViewportCache = {};
+        return;
+    }
+    if (subtitle == m_cachedSubtitle && width == m_subtitleTextureWidth && height == m_subtitleTextureHeight &&
+        videoViewport.TopLeftX == m_subtitleViewportCache.TopLeftX &&
+        videoViewport.TopLeftY == m_subtitleViewportCache.TopLeftY &&
+        videoViewport.Width == m_subtitleViewportCache.Width &&
+        videoViewport.Height == m_subtitleViewportCache.Height)
+        return;
+
+    EnsureGdiPlus();
+    Gdiplus::Bitmap bitmap(width, height, PixelFormat32bppARGB);
+    {
+        Gdiplus::Graphics graphics(&bitmap);
+        graphics.Clear(Gdiplus::Color(0, 0, 0, 0));
+        graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+
+        const float fontSize = (std::max)(9.f, (std::max)(videoViewport.Width, videoViewport.Height) / 60.f);
+        auto makeFont = [](const wchar_t* name, float size) -> std::unique_ptr<Gdiplus::Font> {
+            Gdiplus::FontFamily family(name);
+            if (family.GetLastStatus() != Gdiplus::Ok) return {};
+            auto font = std::make_unique<Gdiplus::Font>(&family, size, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            if (font->GetLastStatus() != Gdiplus::Ok) return {};
+            return font;
+        };
+        auto font = makeFont(L"MS Sans Serif", fontSize);
+        if (!font) font = makeFont(L"Arial", fontSize);
+        if (!font) return;
+
+        Gdiplus::RectF bounds;
+        graphics.MeasureString(subtitle.c_str(), static_cast<INT>(subtitle.length()), font.get(),
+            Gdiplus::PointF(0.f, 0.f), &bounds);
+        if (bounds.Width > videoViewport.Width)
+        {
+            auto narrowFont = makeFont(L"Arial Narrow", fontSize);
+            if (narrowFont)
+            {
+                font = std::move(narrowFont);
+                graphics.MeasureString(subtitle.c_str(), static_cast<INT>(subtitle.length()), font.get(),
+                    Gdiplus::PointF(0.f, 0.f), &bounds);
+            }
+        }
+
+        Gdiplus::StringFormat format;
+        format.SetAlignment(Gdiplus::StringAlignmentCenter);
+        format.SetLineAlignment(Gdiplus::StringAlignmentFar);
+        Gdiplus::RectF layout(videoViewport.TopLeftX, videoViewport.TopLeftY,
+            videoViewport.Width, (std::max)(0.f, videoViewport.Height - 2.f));
+        Gdiplus::SolidBrush shadow(Gdiplus::Color(255, 0, 0, 0));
+        Gdiplus::SolidBrush foreground(Gdiplus::Color(255, 255, 255, 255));
+        Gdiplus::RectF shadowLayout(layout.X + 1.f, layout.Y + 1.f, layout.Width, layout.Height);
+        graphics.DrawString(subtitle.c_str(), static_cast<INT>(subtitle.length()), font.get(),
+            shadowLayout, &format, &shadow);
+        graphics.DrawString(subtitle.c_str(), static_cast<INT>(subtitle.length()), font.get(),
+            layout, &format, &foreground);
+        graphics.Flush();
+    }
+
+    Gdiplus::Rect rect(0, 0, width, height);
+    Gdiplus::BitmapData bitmapData{};
+    if (bitmap.LockBits(&rect, ImageLockModeRead, PixelFormat32bppARGB, &bitmapData) != Gdiplus::Ok)
+        return;
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = width; td.Height = height; td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = bitmapData.Scan0;
+    init.SysMemPitch = static_cast<UINT>(std::abs(bitmapData.Stride));
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    HRESULT hr = m_device->CreateTexture2D(&td, &init, &texture);
+    bitmap.UnlockBits(&bitmapData);
+    if (FAILED(hr)) return;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> view;
+    if (FAILED(m_device->CreateShaderResourceView(texture.Get(), nullptr, &view))) return;
+
+    m_subtitleTexture = std::move(texture);
+    m_subtitleView = std::move(view);
+    m_cachedSubtitle = subtitle;
+    m_subtitleTextureWidth = width;
+    m_subtitleTextureHeight = height;
+    m_subtitleViewportCache = videoViewport;
+}
+
+bool CPlayerViewD3D11::CopyHardwareFrameToCpu()
+{
+    if (!m_isHardwareFrame || !m_hwTexture) return false;
+    D3D11_TEXTURE2D_DESC sourceDesc{};
+    m_hwTexture->GetDesc(&sourceDesc);
+    D3D11_TEXTURE2D_DESC stagingDesc = sourceDesc;
+    stagingDesc.ArraySize = 1;
+    stagingDesc.Usage = D3D11_USAGE_STAGING;
+    stagingDesc.BindFlags = 0;
+    stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    stagingDesc.MiscFlags = 0;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(m_device->CreateTexture2D(&stagingDesc, nullptr, &staging))) return false;
+    const UINT sourceSubresource = D3D11CalcSubresource(0, m_hwArraySlice, sourceDesc.MipLevels);
+    m_context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, m_hwTexture.Get(), sourceSubresource, nullptr);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(m_context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+
+    const UINT w = m_videoWidth, h = m_videoHeight;
+    m_yData.resize(static_cast<size_t>(w) * h);
+    m_uData.resize(static_cast<size_t>(w / 2) * (h / 2));
+    m_vData.resize(static_cast<size_t>(w / 2) * (h / 2));
+    if (m_hwFormat == DXGI_FORMAT_NV12)
+    {
+        const BYTE* yPlane = static_cast<const BYTE*>(mapped.pData);
+        const BYTE* uvPlane = yPlane + static_cast<size_t>(mapped.RowPitch) * h;
+        for (UINT row = 0; row < h; ++row)
+            memcpy(m_yData.data() + static_cast<size_t>(row) * w, yPlane + static_cast<size_t>(row) * mapped.RowPitch, w);
+        for (UINT row = 0; row < h / 2; ++row)
+            for (UINT col = 0; col < w / 2; ++col) {
+                m_uData[static_cast<size_t>(row) * (w / 2) + col] = uvPlane[static_cast<size_t>(row) * mapped.RowPitch + col * 2];
+                m_vData[static_cast<size_t>(row) * (w / 2) + col] = uvPlane[static_cast<size_t>(row) * mapped.RowPitch + col * 2 + 1];
+            }
+    }
+    else
+    {
+        const uint16_t* yPlane = static_cast<const uint16_t*>(mapped.pData);
+        const uint16_t* uvPlane = reinterpret_cast<const uint16_t*>(static_cast<const BYTE*>(mapped.pData) + static_cast<size_t>(mapped.RowPitch) * h);
+        const bool p010 = m_hwFormat == DXGI_FORMAT_P010;
+        auto to8 = [p010](uint16_t value) -> BYTE {
+            if (p010) value = static_cast<uint16_t>(value >> 6);
+            return static_cast<BYTE>((static_cast<uint32_t>(value) * 255u + (p010 ? 511u : 32767u)) / (p010 ? 1023u : 65535u));
+        };
+        for (UINT row = 0; row < h; ++row)
+            for (UINT col = 0; col < w; ++col)
+                m_yData[static_cast<size_t>(row) * w + col] = to8(yPlane[static_cast<size_t>(row) * mapped.RowPitch / 2 + col]);
+        for (UINT row = 0; row < h / 2; ++row)
+            for (UINT col = 0; col < w / 2; ++col) {
+                const size_t index = static_cast<size_t>(row) * (mapped.RowPitch / 2) + col * 2;
+                m_uData[static_cast<size_t>(row) * (w / 2) + col] = to8(uvPlane[index]);
+                m_vData[static_cast<size_t>(row) * (w / 2) + col] = to8(uvPlane[index + 1]);
+            }
+    }
+    m_context->Unmap(staging.Get(), 0);
+    return true;
 }
 
 void CPlayerViewD3D11::OnDraw(CDC*) { RenderFrame(); }
@@ -381,8 +742,9 @@ void CPlayerViewD3D11::OnEditPaste()
 void CPlayerViewD3D11::OnEditCopy()
 {
     CSingleLock lock(&m_csFrame, TRUE);
-    if (!m_hasFrame || m_yData.empty() || m_uData.empty() || m_vData.empty())
-        return;
+    if (!m_hasFrame) return;
+    if (m_isHardwareFrame && !CopyHardwareFrameToCpu()) return;
+    if (m_yData.empty() || m_uData.empty() || m_vData.empty()) return;
 
     const bool rotated = GetDocument()->isOrientationUpend();
     const bool mirrorX = GetDocument()->isOrientationMirrorx();
@@ -439,5 +801,6 @@ void CPlayerViewD3D11::OnEditCopy()
 }
 
 #pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "d3d10.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3dcompiler.lib")
