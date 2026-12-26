@@ -28,10 +28,10 @@ enum { WM_DRAW_FRAME_D3D11 = WM_USER + 111 };
 
 namespace
 {
-struct Vertex { float x, y, u, v; };
-struct VideoConstants { float uvTransform[4]; float formatFlags[4]; };
+    struct Vertex { float x, y, u, v; };
+    struct VideoConstants { float uvTransform[4]; float formatFlags[4]; };
 
-const char* g_shader = R"(
+    const char* g_shader = R"(
 Texture2D YTex : register(t0);
 Texture2D UTex : register(t1);
 Texture2D VTex : register(t2);
@@ -63,15 +63,15 @@ float4 PSOverlay(VSOut i) : SV_TARGET {
 }
 )";
 
-void EnsureGdiPlus()
-{
-    static std::once_flag once;
-    static ULONG_PTR token = 0;
-    std::call_once(once, [] {
-        Gdiplus::GdiplusStartupInput input;
-        Gdiplus::GdiplusStartup(&token, &input, nullptr);
-    });
-}
+    void EnsureGdiPlus()
+    {
+        static std::once_flag once;
+        static ULONG_PTR token = 0;
+        std::call_once(once, [] {
+            Gdiplus::GdiplusStartupInput input;
+            Gdiplus::GdiplusStartup(&token, &input, nullptr);
+            });
+    }
 }
 
 class FrameListenerD3D11 final : public IFrameListener
@@ -81,7 +81,7 @@ public:
     void updateFrame(IFrameDecoder* decoder, unsigned int generation) override
     {
         m_view->updateFrame();
-        //decoder->finishedDisplayingFrame(generation, IFrameDecoder::RELEASE_FRAME);
+        decoder->finishedDisplayingFrame(generation, IFrameDecoder::RELEASE_FRAME);
     }
     void drawFrame(IFrameDecoder*, unsigned int generation) override
     {
@@ -289,97 +289,117 @@ void CPlayerViewD3D11::ReleaseVideoTextures()
 bool CPlayerViewD3D11::CreateHardwareViews(ID3D11Texture2D* texture, UINT arraySlice,
     DXGI_FORMAT format, UINT visibleWidth, UINT visibleHeight)
 {
-    if (!texture) return false;
+    if (!texture || !m_device || !m_context) return false;
     D3D11_TEXTURE2D_DESC td{};
     texture->GetDesc(&td);
-    if (arraySlice >= td.ArraySize || td.Width == 0 || td.Height == 0 ||
-        visibleWidth == 0 || visibleHeight == 0 ||
-        visibleWidth > td.Width || visibleHeight > td.Height)
+    if (arraySlice >= td.ArraySize || !td.Width || !td.Height ||
+        !visibleWidth || !visibleHeight || visibleWidth > td.Width ||
+        visibleHeight > td.Height || td.Format != format ||
+        td.SampleDesc.Count != 1 || td.MipLevels != 1)
         return false;
 
-    DXGI_FORMAT yFormat = DXGI_FORMAT_UNKNOWN;
-    DXGI_FORMAT uvFormat = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT yFormat, uvFormat;
     if (format == DXGI_FORMAT_NV12) {
         yFormat = DXGI_FORMAT_R8_UNORM;
         uvFormat = DXGI_FORMAT_R8G8_UNORM;
-    } else if (format == DXGI_FORMAT_P010 || format == DXGI_FORMAT_P016) {
+    }
+    else if (format == DXGI_FORMAT_P010 || format == DXGI_FORMAT_P016) {
         yFormat = DXGI_FORMAT_R16_UNORM;
         uvFormat = DXGI_FORMAT_R16G16_UNORM;
-    } else {
-        return false;
     }
+    else return false;
+
+    // A private single-slice planar texture. The pixel shader uses Texture2D,
+    // so its SRVs must be TEXTURE2D, not TEXTURE2DARRAY.
+    D3D11_TEXTURE2D_DESC dstDesc = td;
+    dstDesc.ArraySize = 1;
+    dstDesc.MipLevels = 1;
+    dstDesc.Usage = D3D11_USAGE_DEFAULT;
+    dstDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    dstDesc.CPUAccessFlags = 0;
+    dstDesc.MiscFlags = 0;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> prepared;
+    const bool reusable = [&]() {
+        if (!m_isHardwareFrame || !m_hwTexture) return false;
+        D3D11_TEXTURE2D_DESC old{};
+        m_hwTexture->GetDesc(&old);
+        return old.Width == dstDesc.Width && old.Height == dstDesc.Height &&
+            old.Format == dstDesc.Format && old.ArraySize == 1 &&
+            old.MipLevels == 1 && old.BindFlags == dstDesc.BindFlags;
+        }();
+    if (reusable) prepared = m_hwTexture;
+    else if (FAILED(m_device->CreateTexture2D(&dstDesc, nullptr, &prepared))) return false;
 
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> yView, uvView;
-    Microsoft::WRL::ComPtr<ID3D11Device3> device3;
-    if (SUCCEEDED(m_device.As(&device3)))
-    {
-        // D3D11.3 exposes the NV12/P010 planes explicitly through PlaneSlice.
-        D3D11_SHADER_RESOURCE_VIEW_DESC1 yDesc{};
-        yDesc.Format = yFormat;
-        yDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
-        yDesc.Texture2DArray.MostDetailedMip = 0;
-        yDesc.Texture2DArray.MipLevels = 1;
-        yDesc.Texture2DArray.FirstArraySlice = arraySlice;
-        yDesc.Texture2DArray.ArraySize = 1;
-        yDesc.Texture2DArray.PlaneSlice = 0;
-        D3D11_SHADER_RESOURCE_VIEW_DESC1 uvDesc = yDesc;
-        uvDesc.Format = uvFormat;
-        uvDesc.Texture2DArray.PlaneSlice = 1;
-        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView1> yView1, uvView1;
-        if (FAILED(device3->CreateShaderResourceView1(texture, &yDesc, &yView1)) ||
-            FAILED(device3->CreateShaderResourceView1(texture, &uvDesc, &uvView1)))
-            return false;
-        yView = yView1.Get();
-        uvView = uvView1.Get();
+    if (reusable) {
+        yView = m_yView;
+        uvView = m_uvView;
     }
-    else
-    {
+    else {
         D3D11_SHADER_RESOURCE_VIEW_DESC yDesc{};
         yDesc.Format = yFormat;
-        yDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
-        yDesc.Texture2DArray.MostDetailedMip = 0;
-        yDesc.Texture2DArray.MipLevels = 1;
-        yDesc.Texture2DArray.FirstArraySlice = arraySlice;
-        yDesc.Texture2DArray.ArraySize = 1;
-        D3D11_SHADER_RESOURCE_VIEW_DESC uvDesc = yDesc;
+        yDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        yDesc.Texture2D.MostDetailedMip = 0;
+        yDesc.Texture2D.MipLevels = 1;
+        auto uvDesc = yDesc;
         uvDesc.Format = uvFormat;
-        if (FAILED(m_device->CreateShaderResourceView(texture, &yDesc, &yView)) ||
-            FAILED(m_device->CreateShaderResourceView(texture, &uvDesc, &uvView)))
+        if (FAILED(m_device->CreateShaderResourceView(prepared.Get(), &yDesc, &yView)) ||
+            FAILED(m_device->CreateShaderResourceView(prepared.Get(), &uvDesc, &uvView)))
             return false;
     }
 
-    m_hwTexture = texture;
+    // Allocate the completion query before submitting work, so failure
+    // cannot leave a queued copy without a way to track its completion.
+    D3D11_QUERY_DESC qd{};
+    qd.Query = D3D11_QUERY_EVENT;
+    Microsoft::WRL::ComPtr<ID3D11Query> copyDone;
+    if (FAILED(m_device->CreateQuery(&qd, &copyDone))) return false;
+
+    // m_csFrame serializes preparation and rendering. RenderFrame still waits
+    // for its draw-completion query, so a reused destination is not in use.
+    m_context->CopySubresourceRegion(prepared.Get(), 0, 0, 0, 0,
+        texture, D3D11CalcSubresource(0, arraySlice, td.MipLevels), nullptr);
+    // The decoder can recycle its source slice ONLY after this GPU copy ends.
+    m_context->End(copyDone.Get());
+    m_context->Flush();
+    HRESULT hr;
+    do {
+        hr = m_context->GetData(copyDone.Get(), nullptr, 0,
+            D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (hr == S_FALSE) Sleep(0);
+    } while (hr == S_FALSE);
+    if (hr != S_OK) return false;
+
+    m_hwTexture = std::move(prepared); // owns COPY, never decoder texture
     m_yView = std::move(yView);
     m_uvView = std::move(uvView);
     m_uView.Reset(); m_vView.Reset();
     m_yTexture.Reset(); m_uTexture.Reset(); m_vTexture.Reset();
-    // D3D11VA surfaces can be aligned/padded. Use AVFrame dimensions for
-    // display geometry and crop shader coordinates to the visible frame.
     m_videoWidth = visibleWidth;
     m_videoHeight = visibleHeight;
-    m_hwUvScaleX = static_cast<float>(visibleWidth) / static_cast<float>(td.Width);
-    m_hwUvScaleY = static_cast<float>(visibleHeight) / static_cast<float>(td.Height);
+    m_hwUvScaleX = static_cast<float>(visibleWidth) / td.Width;
+    m_hwUvScaleY = static_cast<float>(visibleHeight) / td.Height;
     m_hwFormat = format;
-    m_hwArraySlice = arraySlice;
+    m_hwArraySlice = 0; // private texture has exactly one slice
     m_isHardwareFrame = true;
     m_yData.clear(); m_uData.clear(); m_vData.clear();
     return true;
 }
-
 bool CPlayerViewD3D11::CreateVideoTextures(UINT width, UINT height)
 {
     ReleaseVideoTextures();
     if (!width || !height || width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
         height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || (width & 1) || (height & 1)) return false;
     auto createPlane = [this](UINT w, UINT h, Microsoft::WRL::ComPtr<ID3D11Texture2D>& tex,
-                              Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& srv) {
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_R8_UNORM; td.SampleDesc.Count = 1;
-        td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        if (FAILED(m_device->CreateTexture2D(&td, nullptr, &tex))) return false;
-        return SUCCEEDED(m_device->CreateShaderResourceView(tex.Get(), nullptr, &srv));
-    };
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& srv) {
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_R8_UNORM; td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(m_device->CreateTexture2D(&td, nullptr, &tex))) return false;
+            return SUCCEEDED(m_device->CreateShaderResourceView(tex.Get(), nullptr, &srv));
+        };
     if (!createPlane(width, height, m_yTexture, m_yView) ||
         !createPlane(width / 2, height / 2, m_uTexture, m_uView) ||
         !createPlane(width / 2, height / 2, m_vTexture, m_vView)) {
@@ -595,7 +615,7 @@ void CPlayerViewD3D11::UpdateSubtitleTexture(const std::wstring& subtitle, int w
             auto font = std::make_unique<Gdiplus::Font>(&family, size, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
             if (font->GetLastStatus() != Gdiplus::Ok) return {};
             return font;
-        };
+            };
         auto font = makeFont(L"MS Sans Serif", fontSize);
         if (!font) font = makeFont(L"Arial", fontSize);
         if (!font) return;
@@ -681,7 +701,7 @@ bool CPlayerViewD3D11::CopyHardwareFrameToCpu()
     if (m_hwFormat == DXGI_FORMAT_NV12)
     {
         const BYTE* yPlane = static_cast<const BYTE*>(mapped.pData);
-        const BYTE* uvPlane = yPlane + static_cast<size_t>(mapped.RowPitch) * h;
+        const BYTE* uvPlane = yPlane + static_cast<size_t>(mapped.RowPitch) * sourceDesc.Height;
         for (UINT row = 0; row < h; ++row)
             memcpy(m_yData.data() + static_cast<size_t>(row) * w, yPlane + static_cast<size_t>(row) * mapped.RowPitch, w);
         for (UINT row = 0; row < h / 2; ++row)
@@ -698,7 +718,7 @@ bool CPlayerViewD3D11::CopyHardwareFrameToCpu()
         auto to8 = [p010](uint16_t value) -> BYTE {
             if (p010) value = static_cast<uint16_t>(value >> 6);
             return static_cast<BYTE>((static_cast<uint32_t>(value) * 255u + (p010 ? 511u : 32767u)) / (p010 ? 1023u : 65535u));
-        };
+            };
         for (UINT row = 0; row < h; ++row)
             for (UINT col = 0; col < w; ++col)
                 m_yData[static_cast<size_t>(row) * w + col] = to8(yPlane[static_cast<size_t>(row) * mapped.RowPitch / 2 + col]);
@@ -726,7 +746,8 @@ LRESULT CPlayerViewD3D11::DrawFrame(WPARAM, LPARAM generation)
 {
     Invalidate(FALSE);
     UpdateWindow();
-    GetDocument()->getFrameDecoder()->finishedDisplayingFrame(static_cast<unsigned int>(generation));// , IFrameDecoder::FINALIZE_DISPLAY);
+    GetDocument()->getFrameDecoder()->finishedDisplayingFrame(
+        static_cast<unsigned int>(generation), IFrameDecoder::FINALIZE_DISPLAY);
     return 0;
 }
 BOOL CPlayerViewD3D11::OnWndMsg(UINT message, WPARAM wParam, LPARAM lParam, LRESULT* result)
@@ -793,8 +814,8 @@ void CPlayerViewD3D11::OnEditCopy()
     }
     GlobalUnlock(memory);
     if (!OpenClipboard())//m_hWnd)) 
-    { 
-        GlobalFree(memory); return; 
+    {
+        GlobalFree(memory); return;
     }
     EmptyClipboard();
     if (!SetClipboardData(CF_DIB, memory)) GlobalFree(memory);
