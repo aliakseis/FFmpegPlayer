@@ -123,7 +123,6 @@ class FFmpegDecoder final : public IFrameDecoder, public IAudioPlayerCallback
     }
 
     void SetD3D11Device(void* device) override;
-    void releaseFrameLease(void* lease) override;
 
     bool getFrameRenderingData(FrameRenderingData* data) override;
 

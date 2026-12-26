@@ -83,7 +83,6 @@ private:
     int m_aspectDen = 1;
     bool m_hasFrame = false;
     bool m_isHardwareFrame = false;
-    void* m_frameLease = nullptr;
     DXGI_FORMAT m_hwFormat = DXGI_FORMAT_UNKNOWN;
     UINT m_hwArraySlice = 0;
     int m_subtitleTextureWidth = 0;

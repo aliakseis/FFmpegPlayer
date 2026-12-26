@@ -1015,16 +1015,6 @@ void FFmpegDecoder::SetD3D11Device(void* device)
 #endif
 }
 
-void FFmpegDecoder::releaseFrameLease(void* lease)
-{
-#ifdef _WIN32
-    AVFrame* frame = static_cast<AVFrame*>(lease);
-    av_frame_free(&frame);
-#else
-    (void)lease;
-#endif
-}
-
 void FFmpegDecoder::SetFrameFormat(FrameFormat format, bool allowDirect3dData)
 { 
     static_assert(PIX_FMT_YUV420P == AV_PIX_FMT_YUV420P, "FrameFormat and AVPixelFormat values must coincide.");
@@ -1048,7 +1038,8 @@ void FFmpegDecoder::doOnFinishedDisplayingFrame(unsigned int generation, Finishe
         if (mode != FINALIZE_DISPLAY && m_videoFramesQueue.canPop())
         {
             VideoFrame &current_frame = m_videoFramesQueue.front();
-            if (current_frame.m_image->format == AV_PIX_FMT_DXVA2_VLD)
+            if (current_frame.m_image->format == AV_PIX_FMT_DXVA2_VLD
+                || current_frame.m_image->format == AV_PIX_FMT_D3D11)
             {
                 av_frame_unref(current_frame.m_image.get());
             }
@@ -1142,8 +1133,6 @@ bool FFmpegDecoder::getFrameRenderingData(FrameRenderingData *data)
         D3D11_TEXTURE2D_DESC desc{};
         data->d3d11Texture->GetDesc(&desc);
         data->d3d11Format = static_cast<int>(desc.Format);
-        data->frameLease = av_frame_clone(current_frame.m_image.get());
-        if (!data->frameLease) return false;
     }
 #endif
 #endif
