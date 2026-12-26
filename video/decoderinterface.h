@@ -36,7 +36,6 @@ struct FrameRenderingData
     ID3D11Texture2D* d3d11Texture{};
     unsigned int d3d11Subresource{};
     int d3d11Format{};
-    void* frameLease{}; // Optional decoder-owned reference that pins a hardware surface.
 };
 
 // Interface for listening to frame updates
@@ -141,7 +140,6 @@ struct IFrameDecoder
     // Optional renderer-provided D3D11 device. The default keeps existing
     // decoders and views source-compatible. A decoder may use it for D3D11VA.
     virtual void SetD3D11Device(void* /*device*/) {}
-    virtual void releaseFrameLease(void* /*lease*/) {}
 
     // Retrieve rendering data
     virtual bool getFrameRenderingData(FrameRenderingData* data) = 0;

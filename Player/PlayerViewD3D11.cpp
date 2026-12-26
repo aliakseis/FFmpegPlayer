@@ -81,7 +81,7 @@ public:
     void updateFrame(IFrameDecoder* decoder, unsigned int generation) override
     {
         m_view->updateFrame();
-        decoder->finishedDisplayingFrame(generation, IFrameDecoder::RELEASE_FRAME);
+        //decoder->finishedDisplayingFrame(generation, IFrameDecoder::RELEASE_FRAME);
     }
     void drawFrame(IFrameDecoder*, unsigned int generation) override
     {
@@ -115,8 +115,6 @@ CPlayerViewD3D11::~CPlayerViewD3D11()
     if (m_pDocument && GetDocument()->getFrameDecoder()) {
         auto* decoder = GetDocument()->getFrameDecoder();
         decoder->setFrameListener(nullptr);
-        if (m_frameLease) decoder->releaseFrameLease(m_frameLease);
-        m_frameLease = nullptr;
     }
 }
 
@@ -401,13 +399,11 @@ void CPlayerViewD3D11::updateFrame()
     if (!decoder->getFrameRenderingData(&data))
         return;
     if (data.width <= 0 || data.height <= 0) {
-        if (data.frameLease) decoder->releaseFrameLease(data.frameLease);
         return;
     }
 
     CSingleLock lock(&m_csFrame, TRUE);
     if (!m_device) {
-        if (data.frameLease) decoder->releaseFrameLease(data.frameLease);
         return;
     }
 
@@ -416,17 +412,13 @@ void CPlayerViewD3D11::updateFrame()
         const auto format = static_cast<DXGI_FORMAT>(data.d3d11Format);
         if (!CreateHardwareViews(data.d3d11Texture, data.d3d11Subresource, format,
             static_cast<UINT>(data.width), static_cast<UINT>(data.height))) {
-            if (data.frameLease) decoder->releaseFrameLease(data.frameLease);
             return;
         }
-        if (m_frameLease) decoder->releaseFrameLease(m_frameLease);
-        m_frameLease = data.frameLease;
         m_aspectNum = data.aspectNum > 0 ? data.aspectNum : 1;
         m_aspectDen = data.aspectDen > 0 ? data.aspectDen : 1;
         m_hasFrame = true;
         return;
     }
-    if (data.frameLease) decoder->releaseFrameLease(data.frameLease);
 
     if (!data.image || !data.image[0] || !data.image[1] || !data.image[2] ||
         (data.width & 1) || (data.height & 1))
@@ -454,8 +446,6 @@ void CPlayerViewD3D11::updateFrame()
     m_aspectDen = data.aspectDen > 0 ? data.aspectDen : 1;
     m_isHardwareFrame = false;
     m_hwTexture.Reset(); m_uvView.Reset();
-    if (m_frameLease) decoder->releaseFrameLease(m_frameLease);
-    m_frameLease = nullptr;
     m_hasFrame = true;
 }
 
@@ -736,7 +726,7 @@ LRESULT CPlayerViewD3D11::DrawFrame(WPARAM, LPARAM generation)
 {
     Invalidate(FALSE);
     UpdateWindow();
-    GetDocument()->getFrameDecoder()->finishedDisplayingFrame(static_cast<unsigned int>(generation), IFrameDecoder::FINALIZE_DISPLAY);
+    GetDocument()->getFrameDecoder()->finishedDisplayingFrame(static_cast<unsigned int>(generation));// , IFrameDecoder::FINALIZE_DISPLAY);
     return 0;
 }
 BOOL CPlayerViewD3D11::OnWndMsg(UINT message, WPARAM wParam, LPARAM lParam, LRESULT* result)
