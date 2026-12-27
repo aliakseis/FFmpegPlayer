@@ -800,14 +800,26 @@ bool CPlayerViewD3D11::CopyHardwareFrameToCpu()
 }
 
 void CPlayerViewD3D11::OnDraw(CDC*) { RenderFrame(); }
-void CPlayerViewD3D11::OnPaint() { CPaintDC dc(this); RenderFrame(); }
+
+void CPlayerViewD3D11::OnPaint()
+{
+    CPaintDC dc(this);
+    RenderFrame();
+}
+
 void CPlayerViewD3D11::OnSize(UINT type, int cx, int cy)
 {
     CView::OnSize(type, cx, cy);
-    if (m_swapChain && cx > 0 && cy > 0) { CSingleLock lock(&m_csFrame, TRUE); ResizeSwapChain(cx, cy); }
+    if (m_swapChain && cx > 0 && cy > 0)
+    {
+        CSingleLock lock(&m_csFrame, TRUE);
+        ResizeSwapChain(cx, cy);
+    }
     Invalidate(FALSE);
 }
+
 BOOL CPlayerViewD3D11::OnEraseBkgnd(CDC*) { return TRUE; }
+
 LRESULT CPlayerViewD3D11::DrawFrame(WPARAM, LPARAM generation)
 {
     Invalidate(FALSE);
@@ -816,17 +828,32 @@ LRESULT CPlayerViewD3D11::DrawFrame(WPARAM, LPARAM generation)
         static_cast<unsigned int>(generation), IFrameDecoder::FINALIZE_DISPLAY);
     return 0;
 }
+
 BOOL CPlayerViewD3D11::OnWndMsg(UINT message, WPARAM wParam, LPARAM lParam, LRESULT* result)
 {
-    if (message == WM_PAINT) { OnPaint(); if (result) *result = 0; return TRUE; }
+    if (message == WM_PAINT)
+    {
+        OnPaint();
+        if (result)
+            *result = 0;
+        return TRUE;
+    }
     return __super::OnWndMsg(message, wParam, lParam, result);
 }
-void CPlayerViewD3D11::OnDropFiles(HDROP drop) { GetDocument()->OnDropFiles(drop); CView::OnDropFiles(drop); }
+
+void CPlayerViewD3D11::OnDropFiles(HDROP drop)
+{
+    GetDocument()->OnDropFiles(drop);
+    CView::OnDropFiles(drop);
+}
+
 void CPlayerViewD3D11::OnEditPaste()
 {
     const auto text = GetClipboardText();
-    if (!text.empty()) GetDocument()->OnEditPaste(text);
+    if (!text.empty())
+        GetDocument()->OnEditPaste(text);
 }
+
 void CPlayerViewD3D11::OnEditCopy()
 {
     CSingleLock lock(&m_csFrame, TRUE);
