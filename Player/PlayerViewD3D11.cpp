@@ -286,106 +286,172 @@ void CPlayerViewD3D11::ReleaseVideoTextures()
     m_yData.clear(); m_uData.clear(); m_vData.clear();
 }
 
-bool CPlayerViewD3D11::CreateHardwareViews(ID3D11Texture2D* texture, UINT arraySlice,
-    DXGI_FORMAT format, UINT visibleWidth, UINT visibleHeight)
+bool CPlayerViewD3D11::CreateHardwareViews(
+    ID3D11Texture2D* texture,
+    UINT arraySlice,
+    DXGI_FORMAT format,
+    UINT visibleWidth,
+    UINT visibleHeight)
 {
-    if (!texture || !m_device || !m_context) return false;
-    D3D11_TEXTURE2D_DESC td{};
-    texture->GetDesc(&td);
-    if (arraySlice >= td.ArraySize || !td.Width || !td.Height ||
-        !visibleWidth || !visibleHeight || visibleWidth > td.Width ||
-        visibleHeight > td.Height || td.Format != format ||
-        td.SampleDesc.Count != 1 || td.MipLevels != 1)
+    if (!texture || !m_device || !m_context)
+        return false;
+
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+
+    if (arraySlice >= desc.ArraySize ||
+        !visibleWidth || !visibleHeight ||
+        visibleWidth > desc.Width ||
+        visibleHeight > desc.Height ||
+        desc.Format != format ||
+        desc.MipLevels != 1 ||
+        desc.SampleDesc.Count != 1)
         return false;
 
     DXGI_FORMAT yFormat, uvFormat;
-    if (format == DXGI_FORMAT_NV12) {
+
+    switch (format)
+    {
+    case DXGI_FORMAT_NV12:
         yFormat = DXGI_FORMAT_R8_UNORM;
         uvFormat = DXGI_FORMAT_R8G8_UNORM;
-    }
-    else if (format == DXGI_FORMAT_P010 || format == DXGI_FORMAT_P016) {
+        break;
+
+    case DXGI_FORMAT_P010:
+    case DXGI_FORMAT_P016:
         yFormat = DXGI_FORMAT_R16_UNORM;
         uvFormat = DXGI_FORMAT_R16G16_UNORM;
-    }
-    else return false;
+        break;
 
-    // A private single-slice planar texture. The pixel shader uses Texture2D,
-    // so its SRVs must be TEXTURE2D, not TEXTURE2DARRAY.
-    D3D11_TEXTURE2D_DESC dstDesc = td;
-    dstDesc.ArraySize = 1;
-    dstDesc.MipLevels = 1;
-    dstDesc.Usage = D3D11_USAGE_DEFAULT;
-    dstDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    dstDesc.CPUAccessFlags = 0;
-    dstDesc.MiscFlags = 0;
+    default:
+        return false;
+    }
+
+    // Configure the renderer-owned texture.
+    desc.ArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    desc.CPUAccessFlags = 0;
+    desc.MiscFlags = 0;
+
+    // Reuse the existing texture when compatible.
+    bool reuse = false;
+
+    if (m_isHardwareFrame && m_hwTexture && m_yView && m_uvView)
+    {
+        D3D11_TEXTURE2D_DESC current{};
+        m_hwTexture->GetDesc(&current);
+
+        reuse =
+            current.Width == desc.Width &&
+            current.Height == desc.Height &&
+            current.Format == desc.Format &&
+            current.ArraySize == 1 &&
+            current.MipLevels == 1 &&
+            current.BindFlags == desc.BindFlags;
+    }
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> prepared;
-    const bool reusable = [&]() {
-        if (!m_isHardwareFrame || !m_hwTexture) return false;
-        D3D11_TEXTURE2D_DESC old{};
-        m_hwTexture->GetDesc(&old);
-        return old.Width == dstDesc.Width && old.Height == dstDesc.Height &&
-            old.Format == dstDesc.Format && old.ArraySize == 1 &&
-            old.MipLevels == 1 && old.BindFlags == dstDesc.BindFlags;
-        }();
-    if (reusable) prepared = m_hwTexture;
-    else if (FAILED(m_device->CreateTexture2D(&dstDesc, nullptr, &prepared))) return false;
-
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> yView, uvView;
-    if (reusable) {
+
+    if (reuse)
+    {
+        prepared = m_hwTexture;
         yView = m_yView;
         uvView = m_uvView;
     }
-    else {
-        D3D11_SHADER_RESOURCE_VIEW_DESC yDesc{};
-        yDesc.Format = yFormat;
-        yDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        yDesc.Texture2D.MostDetailedMip = 0;
-        yDesc.Texture2D.MipLevels = 1;
-        auto uvDesc = yDesc;
-        uvDesc.Format = uvFormat;
-        if (FAILED(m_device->CreateShaderResourceView(prepared.Get(), &yDesc, &yView)) ||
-            FAILED(m_device->CreateShaderResourceView(prepared.Get(), &uvDesc, &uvView)))
+    else
+    {
+        if (FAILED(m_device->CreateTexture2D(
+            &desc, nullptr, &prepared)))
+            return false;
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srv.Texture2D.MostDetailedMip = 0;
+        srv.Texture2D.MipLevels = 1;
+
+        srv.Format = yFormat;
+
+        if (FAILED(m_device->CreateShaderResourceView(
+            prepared.Get(), &srv, &yView)))
+            return false;
+
+        srv.Format = uvFormat;
+
+        if (FAILED(m_device->CreateShaderResourceView(
+            prepared.Get(), &srv, &uvView)))
             return false;
     }
 
-    // Allocate the completion query before submitting work, so failure
-    // cannot leave a queued copy without a way to track its completion.
-    D3D11_QUERY_DESC qd{};
-    qd.Query = D3D11_QUERY_EVENT;
-    Microsoft::WRL::ComPtr<ID3D11Query> copyDone;
-    if (FAILED(m_device->CreateQuery(&qd, &copyDone))) return false;
+    // Create the completion query before submitting the copy.
+    D3D11_QUERY_DESC queryDesc{};
+    queryDesc.Query = D3D11_QUERY_EVENT;
 
-    // m_csFrame serializes preparation and rendering. RenderFrame still waits
-    // for its draw-completion query, so a reused destination is not in use.
-    m_context->CopySubresourceRegion(prepared.Get(), 0, 0, 0, 0,
-        texture, D3D11CalcSubresource(0, arraySlice, td.MipLevels), nullptr);
-    // The decoder can recycle its source slice ONLY after this GPU copy ends.
-    m_context->End(copyDone.Get());
+    Microsoft::WRL::ComPtr<ID3D11Query> query;
+
+    if (FAILED(m_device->CreateQuery(&queryDesc, &query)))
+        return false;
+
+    // Copy both Y and UV planes in one GPU operation.
+    m_context->CopySubresourceRegion(
+        prepared.Get(),
+        0,
+        0, 0, 0,
+        texture,
+        D3D11CalcSubresource(0, arraySlice, 1),
+        nullptr);
+
+    // Ensure the decoder can safely recycle its surface.
+    m_context->End(query.Get());
     m_context->Flush();
-    HRESULT hr;
-    do {
-        hr = m_context->GetData(copyDone.Get(), nullptr, 0,
-            D3D11_ASYNC_GETDATA_DONOTFLUSH);
-        if (hr == S_FALSE) Sleep(0);
-    } while (hr == S_FALSE);
-    if (hr != S_OK) return false;
 
-    m_hwTexture = std::move(prepared); // owns COPY, never decoder texture
+    HRESULT hr;
+
+    do
+    {
+        hr = m_context->GetData(
+            query.Get(), nullptr, 0,
+            D3D11_ASYNC_GETDATA_DONOTFLUSH);
+
+        if (hr == S_FALSE)
+            Sleep(0);
+
+    } while (hr == S_FALSE);
+
+    if (hr != S_OK)
+        return false;
+
+    // Commit the prepared frame.
+    m_hwTexture = std::move(prepared);
     m_yView = std::move(yView);
     m_uvView = std::move(uvView);
-    m_uView.Reset(); m_vView.Reset();
-    m_yTexture.Reset(); m_uTexture.Reset(); m_vTexture.Reset();
+
+    m_uView.Reset();
+    m_vView.Reset();
+
+    m_yTexture.Reset();
+    m_uTexture.Reset();
+    m_vTexture.Reset();
+
     m_videoWidth = visibleWidth;
     m_videoHeight = visibleHeight;
-    m_hwUvScaleX = static_cast<float>(visibleWidth) / td.Width;
-    m_hwUvScaleY = static_cast<float>(visibleHeight) / td.Height;
+
+    m_hwUvScaleX = float(visibleWidth) / desc.Width;
+    m_hwUvScaleY = float(visibleHeight) / desc.Height;
+
     m_hwFormat = format;
-    m_hwArraySlice = 0; // private texture has exactly one slice
+    m_hwArraySlice = 0;
     m_isHardwareFrame = true;
-    m_yData.clear(); m_uData.clear(); m_vData.clear();
+
+    m_yData.clear();
+    m_uData.clear();
+    m_vData.clear();
+
     return true;
 }
+
 bool CPlayerViewD3D11::CreateVideoTextures(UINT width, UINT height)
 {
     ReleaseVideoTextures();
