@@ -36,6 +36,7 @@ public:
     void updateFrame(IFrameDecoder* decoder, unsigned int generation) override
     {
         m_view->updateFrame();
+        decoder->finishedDisplayingFrame(generation, IFrameDecoder::RELEASE_FRAME);
     }
     void drawFrame(IFrameDecoder*, unsigned int generation) override
     {
@@ -403,10 +404,10 @@ void CPlayerViewD3D11::OnSize(UINT type, int cx, int cy) {
 BOOL CPlayerViewD3D11::OnEraseBkgnd(CDC*) { return TRUE; }
 LRESULT CPlayerViewD3D11::DrawFrame(WPARAM, LPARAM generation) {
     // Contract: updateFrame() for this generation has completed before this notification.
-    GetDocument()->getFrameDecoder()->finishedDisplayingFrame(
-        static_cast<unsigned int>(generation), IFrameDecoder::RELEASE_AND_FINALIZE);
     Invalidate(FALSE);
     UpdateWindow();
+    GetDocument()->getFrameDecoder()->finishedDisplayingFrame(
+        static_cast<unsigned int>(generation), IFrameDecoder::FINALIZE_DISPLAY);
     return 0;
 }
 BOOL CPlayerViewD3D11::OnWndMsg(UINT message, WPARAM wp, LPARAM lp, LRESULT* result) {
