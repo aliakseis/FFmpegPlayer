@@ -341,11 +341,11 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "CompanyName", "Sanko"
+            VALUE "CompanyName", "aliakseis"
             VALUE "FileDescription", "FFmpeg Player"
             VALUE "FileVersion", "1.0.0.1"
             VALUE "InternalName", "Player.exe"
-            VALUE "LegalCopyright", "© 2015-2021 Sanko.  All rights reserved."
+            VALUE "LegalCopyright", "© 2015-2026 Sanko.  All rights reserved."
             VALUE "OriginalFilename", "Player.exe"
             VALUE "ProductName", "FFmpeg Player"
             VALUE "ProductVersion", "1.0.0.1"
