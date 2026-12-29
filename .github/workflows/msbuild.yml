@@ -61,7 +61,7 @@ jobs:
           ./vcpkg integrate install
 
     - name: Install dependencies
-      run: ./vcpkg/vcpkg install boost boost-log dtl ffmpeg[ffmpeg,x264,nonfree,gpl,vpx,webp,zlib,xml2,openssl] opencv4 python3 boost-python opencl --triplet=${{matrix.platform}}-windows
+      run: ./vcpkg/vcpkg install boost boost-log dtl ffmpeg[ffmpeg,x264,nonfree,gpl,vpx,webp,zlib,xml2,network] opencv4 python3 boost-python opencl --triplet=${{matrix.platform}}-windows
 
     - name: Restore NuGet packages
       working-directory: ${{env.GITHUB_WORKSPACE}}
@@ -99,6 +99,14 @@ jobs:
 
     - name: Delete .lib files
       run: Remove-Item -Path "./${{matrix.platform == 'x64' && matrix.platform || ''}}/Release/*.lib" -Force
+
+    - name: Sign binaries
+      run: |
+        $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=PlayerDev" -CertStoreLocation "Cert:\CurrentUser\My"
+        $releaseDir = "./${{matrix.platform == 'x64' && matrix.platform || ''}}/Release"
+        Get-ChildItem -Path $releaseDir -Include *.exe,*.dll -Recurse | ForEach-Object {
+          Set-AuthenticodeSignature -FilePath $_.FullName -Certificate $cert
+        }
 
     - name: Upload build artifacts
       uses: actions/upload-artifact@v4
